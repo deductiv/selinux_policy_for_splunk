@@ -11,6 +11,10 @@ import os
 import re
 
 
+_SYSTEMD_DROPIN_DIR = "/etc/systemd/system/Splunkd.service.d"
+_SYSTEMD_DROPIN_FILE = f"{_SYSTEMD_DROPIN_DIR}/selinux-restorecon.conf"
+
+
 def build_fcontext_rules(splunk_home, splunk_db):
     """
     Build the ordered list of ``(path_regex, selinux_type)`` tuples that
@@ -187,3 +191,124 @@ def discover_volume_paths(splunk_home, splunk_db, runner):
         paths.add(real_val)
 
     return sorted(paths)
+
+
+# ── systemd restorecon drop-in ─────────────────────────────────────────────
+
+def configure_restorecon_dropin(splunk_home, runner, rollback_mgr):
+    """
+    Add ``ExecStartPre=-/sbin/restorecon -R <splunk_home>`` to the Splunkd
+    systemd service via a drop-in override.
+
+    This ensures SELinux file contexts under *splunk_home* are repaired
+    automatically before Splunk starts — for example after ``cp``-ing or
+    ``rsync``-ing files in from outside the Splunk tree.
+
+    The function:
+
+    1. Checks that ``Splunkd.service`` exists on the system.
+    2. Checks whether ``restorecon`` is already present in ``ExecStartPre``
+       (via ``systemctl show -P ExecStartPre``).
+    3. Applies the drop-in via ``systemctl edit`` (with ``--stdin`` when
+       available, falling back to writing the drop-in file directly for
+       older systemd versions).
+    4. Registers a rollback action (``systemctl revert Splunkd``).
+
+    This is idempotent — calling it multiple times will not duplicate the
+    drop-in.
+
+    Args:
+        splunk_home:  Absolute path to the Splunk installation directory.
+        runner:       :class:`~lib.runner.CommandRunner` instance.
+        rollback_mgr: :class:`~lib.rollback.RollbackManager` instance.
+
+    Returns:
+        ``True`` if the drop-in was applied, ``False`` if skipped (service
+        not found or already configured).
+    """
+    service = "Splunkd.service"
+
+    # 1. Does the service unit exist?
+    result = runner.run(
+        ["systemctl", "list-units", "--type=service", "--all", service],
+        check=False, capture=True,
+    )
+    if result is None:  # preview mode
+        print(f"  [PREVIEW] Check if {service} exists", flush=True)
+        return False
+    if result.returncode != 0 or "0 loaded units" in result.stdout:
+        return False
+
+    # 2. Is restorecon already configured in ExecStartPre?
+    result = runner.run(
+        ["systemctl", "show", service, "-P", "ExecStartPre"],
+        check=False, capture=True,
+    )
+    if result and result.returncode == 0 and result.stdout.strip():
+        for line in result.stdout.strip().splitlines():
+            if "/sbin/restorecon" in line or "restorecon" in line:
+                print(
+                    f"  restorecon drop-in already configured for {service}",
+                    flush=True,
+                )
+                return True  # already set — idempotent
+
+    # 3. Apply the drop-in
+    dropin_content = (
+        "# Managed by splunk_selinux_policy_installer — do not hand-edit.\n"
+        "[Service]\n"
+        f"ExecStartPre=-/sbin/restorecon -R {splunk_home}\n"
+    )
+
+    # Prefer systemctl edit --stdin (systemd >= 247, RHEL 9+).
+    supports_stdin = _check_systemctl_stdin_flag(runner)
+    if supports_stdin:
+        runner.run([
+            "systemctl", "edit",
+            "--drop-in=selinux-restorecon",
+            "--stdin", "--force",
+            service,
+        ], input_data=dropin_content)
+    else:
+        # Fallback for older systemd (RHEL 7/8): mkdir + write via shell.
+        mkdir_cmd = ["mkdir", "-p", _SYSTEMD_DROPIN_DIR]
+        runner.run(mkdir_cmd)
+        rollback_mgr.record(
+            ["rm", "-rf", _SYSTEMD_DROPIN_DIR],
+            f"Remove systemd drop-in dir {_SYSTEMD_DROPIN_DIR}",
+        )
+        # Write the file via a shell command using tee so it's
+        # done through a command, not a direct file write.
+        runner.run([
+            "sh", "-c",
+            f"cat > {_SYSTEMD_DROPIN_FILE} <<'SELINUX_EOF'\n"
+            f"{dropin_content}"
+            f"SELINUX_EOF",
+        ])
+
+    rollback_mgr.record(
+        ["systemctl", "revert", service],
+        f"Revert systemd drop-in for {service}",
+    )
+    print(
+        f"  Configured ExecStartPre restorecon for {service}",
+        flush=True,
+    )
+    return True
+
+
+def _check_systemctl_stdin_flag(runner):
+    """
+    Return ``True`` if ``systemctl edit`` supports the ``--stdin`` flag
+    (systemd >= 247).  Uses a cached result per session.
+    """
+    if not hasattr(_check_systemctl_stdin_flag, "_cached"):
+        result = runner.run(
+            ["systemctl", "edit", "--help"],
+            check=False, capture=True,
+        )
+        if result is None:  # preview
+            _check_systemctl_stdin_flag._cached = False
+        else:
+            _check_systemctl_stdin_flag._cached = "--stdin" in (result.stdout or "")
+    return _check_systemctl_stdin_flag._cached

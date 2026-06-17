@@ -57,6 +57,7 @@ from lib.fcontext import (
     run_restorecon,
     add_extra_fcontext,
     discover_volume_paths,
+    configure_restorecon_dropin,
 )
 from lib.rbac import configure_rbac
 
@@ -307,6 +308,8 @@ def main(argv=None):
         if args.configure_rbac:
             print(f"  Configuring RBAC for group '{args.configure_rbac}'...", flush=True)
             configure_rbac(args.configure_rbac, runner, rollback_mgr)
+        print("  Configuring systemd restorecon drop-in...", flush=True)
+        configure_restorecon_dropin(splunk_home, runner, rollback_mgr)
 
     except (CommandError, EnvironmentError, OSError) as exc:
         print(f"\nERROR: {exc}", file=sys.stderr, flush=True)

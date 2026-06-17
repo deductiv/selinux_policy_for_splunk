@@ -11,7 +11,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from lib.fcontext import build_fcontext_rules, apply_fcontext_rules, run_restorecon, discover_volume_paths
+from lib.fcontext import build_fcontext_rules, apply_fcontext_rules, run_restorecon, discover_volume_paths, configure_restorecon_dropin
 from lib.runner import CommandRunner
 from lib.rollback import RollbackManager
 
@@ -332,6 +332,129 @@ class TestDiscoverVolumePaths(unittest.TestCase):
              patch("os.path.realpath", side_effect=lambda p: p):
             paths = discover_volume_paths("/opt/splunk", "/opt/splunk/var/lib/splunk", runner)
         self.assertEqual(paths, [])
+
+
+class TestConfigureRestoreconDropin(unittest.TestCase):
+    """Verify systemd drop-in detection, idempotency, and application."""
+
+    def _mock_runner(self, preview=False):
+        runner = MagicMock(spec=CommandRunner)
+        runner.preview = preview
+        return runner
+
+    def _ok_result(self, stdout="", returncode=0):
+        r = MagicMock()
+        r.stdout = stdout
+        r.returncode = returncode
+        return r
+
+    def test_skips_when_service_not_found(self):
+        runner = self._mock_runner()
+        rollback = RollbackManager()
+        result = self._ok_result(stdout="0 loaded units", returncode=0)
+        runner.run.return_value = result
+        with patch("os.path.isfile", return_value=True), \
+             patch("os.access", return_value=True):
+            ok = configure_restorecon_dropin("/opt/splunk", runner, rollback)
+        self.assertFalse(ok)
+        # Only the list-units check was made
+        self.assertEqual(runner.run.call_count, 1)
+
+    def test_skips_when_list_units_fails(self):
+        runner = self._mock_runner()
+        rollback = RollbackManager()
+        result = self._ok_result(stdout="", returncode=1)
+        runner.run.return_value = result
+        ok = configure_restorecon_dropin("/opt/splunk", runner, rollback)
+        self.assertFalse(ok)
+
+    def test_returns_true_when_restorecon_already_set(self):
+        runner = self._mock_runner()
+        rollback = RollbackManager()
+        # First call: list-units succeeds
+        # Second call: show ExecStartPre, one line has restorecon
+        def side_effect(cmd, **kw):
+            if "list-units" in cmd:
+                return self._ok_result(stdout="1 loaded units")
+            if "-P" in cmd or "ExecStartPre" in cmd:
+                return self._ok_result(stdout="/sbin/restorecon -R /opt/splunk\n")
+            return self._ok_result()
+        runner.run.side_effect = side_effect
+        ok = configure_restorecon_dropin("/opt/splunk", runner, rollback)
+        self.assertTrue(ok)
+        # Should not have attempted to apply the drop-in
+        edit_calls = [c for c in runner.run.call_args_list
+                      if "edit" in c[0][0]]
+        self.assertEqual(edit_calls, [])
+
+    def test_preview_returns_false(self):
+        runner = self._mock_runner(preview=True)
+        rollback = RollbackManager()
+        ok = configure_restorecon_dropin("/opt/splunk", runner, rollback)
+        self.assertFalse(ok)
+
+    def test_applies_dropin_when_not_configured(self):
+        runner = self._mock_runner()
+        rollback = RollbackManager()
+
+        def side_effect(cmd, **kw):
+            if "list-units" in cmd:
+                return self._ok_result(stdout="1 loaded units")
+            if "-P" in cmd or "ExecStartPre" in cmd:
+                return self._ok_result(stdout="")  # no ExecStartPre
+            if "edit" in cmd and "--stdin" in cmd:
+                return self._ok_result()
+            return self._ok_result()
+        runner.run.side_effect = side_effect
+
+        with patch("lib.fcontext._check_systemctl_stdin_flag", return_value=True):
+            ok = configure_restorecon_dropin("/opt/splunk", runner, rollback)
+        self.assertTrue(ok)
+        # Should have called systemctl edit with --stdin
+        edit_calls = [c for c in runner.run.call_args_list
+                      if "edit" in c[0][0] and "--stdin" in c[0][0]]
+        self.assertEqual(len(edit_calls), 1)
+        self.assertIn("selinux-restorecon", str(edit_calls[0][0][0]))
+
+    def test_applies_dropin_via_shell_fallback(self):
+        runner = self._mock_runner()
+        rollback = RollbackManager()
+
+        def side_effect(cmd, **kw):
+            if "list-units" in cmd:
+                return self._ok_result(stdout="1 loaded units")
+            if "-P" in cmd or "ExecStartPre" in cmd:
+                return self._ok_result(stdout="")  # no ExecStartPre
+            return self._ok_result()
+        runner.run.side_effect = side_effect
+
+        with patch("lib.fcontext._check_systemctl_stdin_flag", return_value=False):
+            ok = configure_restorecon_dropin("/opt/splunk", runner, rollback)
+        self.assertTrue(ok)
+        # Should have called mkdir + sh -c (shell fallback)
+        mkdir_calls = [c for c in runner.run.call_args_list
+                       if "mkdir" in c[0][0]]
+        self.assertEqual(len(mkdir_calls), 1)
+
+    def test_rollback_registered_for_systemctl_revert(self):
+        runner = self._mock_runner()
+        rollback = RollbackManager()
+
+        def side_effect(cmd, **kw):
+            if "list-units" in cmd:
+                return self._ok_result(stdout="1 loaded units")
+            if "-P" in cmd or "ExecStartPre" in cmd:
+                return self._ok_result(stdout="")
+            return self._ok_result()
+        runner.run.side_effect = side_effect
+
+        with patch("lib.fcontext._check_systemctl_stdin_flag", return_value=True):
+            configure_restorecon_dropin("/opt/splunk", runner, rollback)
+        # Should have registered systemctl revert
+        revert_cmds = [e["cmd"] for e in rollback._stack
+                       if "revert" in e["cmd"]]
+        self.assertEqual(len(revert_cmds), 1)
+        self.assertIn("Splunkd.service", str(revert_cmds[0]))
 
 
 if __name__ == "__main__":
