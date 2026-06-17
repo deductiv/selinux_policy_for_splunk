@@ -2,6 +2,26 @@
 
 ########################################
 ## <summary>
+##	Allow a domain to check the status of the Splunk systemd service.
+## </summary>
+## <param name="domain">
+##	<summary>
+##	Domain allowed access.
+##	</summary>
+## </param>
+#
+interface(`splunk_systemd_status',`
+	gen_require(`
+		type splunk_t;
+	')
+
+	optional_policy(`
+		systemd_read_fifo_file_passwd_run($1)
+	')
+	init_get_all_units_status($1)
+')
+
+## <summary>
 ##	Execute TEMPLATE in the splunk domain.
 ## </summary>
 ## <param name="domain">
@@ -175,10 +195,8 @@ interface(`splunk_admin',`
 	admin_pattern($1, splunk_rw_t)
 	admin_pattern($1, splunk_exec_t)
 	manage_files_pattern($1, splunk_initrc_exec_t, splunk_initrc_exec_t)
-	ifdef(`distro_rhel7',`
-		optional_policy(`
-			systemd_passwd_agent_exec($1)
-			systemd_read_fifo_file_passwd_run($1)
-		')
+	optional_policy(`
+		systemd_passwd_agent_exec($1)
+		systemd_read_fifo_file_passwd_run($1)
 	')
 ')
