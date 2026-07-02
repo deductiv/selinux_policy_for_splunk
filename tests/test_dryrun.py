@@ -231,6 +231,28 @@ class TestDryRunExitCode(unittest.TestCase):
         code = self._run_main(dry_run_return=False)
         self.assertEqual(code, 1)
 
+    def test_missing_splunk_reaches_preflight(self):
+        patches = [
+            patch("install.get_os_info", return_value={"id": "rhel", "version_id": "8", "id_like": ""}),
+            patch("install.is_debian_based", return_value=False),
+            patch("install.get_rhel_major", return_value=8),
+            patch("install.find_splunk_home", side_effect=EnvironmentError("missing splunk")),
+            patch("install.get_selinux_policy_dir", return_value="/usr/share/selinux/devel"),
+            patch("install._run_dry_run", return_value=False),
+        ]
+        for p in patches:
+            p.start()
+        try:
+            with self.assertRaises(SystemExit) as ctx:
+                install_mod.main(["--dry-run"])
+            self.assertEqual(ctx.exception.code, 1)
+            args, kwargs = install_mod._run_dry_run.call_args
+            self.assertIsNone(args[0])
+            self.assertEqual(kwargs["splunk_home_error"], "missing splunk")
+        finally:
+            for p in patches:
+                p.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

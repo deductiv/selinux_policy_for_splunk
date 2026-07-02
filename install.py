@@ -109,7 +109,15 @@ def _build_parser():
 
 # ── dry-run preflight ──────────────────────────────────────────────────────
 
-def _run_dry_run(splunk_home, splunk_db, rhel_major, src_dir, policy_dir):
+def _run_dry_run(
+    splunk_home,
+    splunk_db,
+    rhel_major,
+    src_dir,
+    policy_dir,
+    splunk_home_error="",
+    policy_dir_error="",
+):
     """
     Execute all preflight checks and print a pass/fail line for each one.
 
@@ -152,43 +160,56 @@ def _run_dry_run(splunk_home, splunk_db, rhel_major, src_dir, policy_dir):
         record("Required tools", True, "all present")
 
     # 4. Policy development Makefile
-    makefile = os.path.join(policy_dir, "Makefile")
+    makefile = os.path.join(policy_dir, "Makefile") if policy_dir else ""
+    makefile_exists = bool(makefile and os.path.isfile(makefile))
     record(
         "Policy devel Makefile",
-        os.path.isfile(makefile),
-        policy_dir if os.path.isfile(makefile) else f"not found in {policy_dir}",
+        makefile_exists,
+        policy_dir if makefile_exists else (policy_dir_error or f"not found in {policy_dir}"),
     )
 
     # 5. Policy interface dir writable
-    services_dir = os.path.join(policy_dir, "include", "services")
-    writable = os.access(services_dir, os.W_OK) if os.path.isdir(services_dir) \
-        else os.access(policy_dir, os.W_OK)
+    services_dir = os.path.join(policy_dir, "include", "services") if policy_dir else ""
+    writable = False
+    if policy_dir:
+        writable = os.access(services_dir, os.W_OK) if os.path.isdir(services_dir) \
+            else os.access(policy_dir, os.W_OK)
     record(
         "Policy interface dir writable",
         writable,
-        services_dir,
+        services_dir or (policy_dir_error or "policy directory not found"),
     )
 
     # 6. Splunk home exists
+    splunk_home_exists = bool(splunk_home and os.path.isdir(splunk_home))
     record(
         "Splunk home directory",
-        os.path.isdir(splunk_home),
-        splunk_home,
+        splunk_home_exists,
+        splunk_home if splunk_home else splunk_home_error,
     )
 
     # 7. SPLUNK_DB exists
+    splunk_db_exists = bool(splunk_db and os.path.isdir(splunk_db))
     record(
         "SPLUNK_DB directory",
-        os.path.isdir(splunk_db),
-        splunk_db,
+        splunk_db_exists,
+        splunk_db if splunk_db else "SPLUNK_HOME not found",
     )
 
-    # 8. Policy .te syntax check via checkmodule
+    # 8. Policy .te syntax check via policy Makefile
     te_path = os.path.join(src_dir, "splunk.te")
-    # Use a real (non-preview) runner for this read-only check.
-    syntax_runner = CommandRunner(preview=False, verbose=False)
-    passed, msg = check_module_syntax(te_path, syntax_runner)
-    record("Policy .te syntax (checkmodule)", passed, msg)
+    if "make" in missing or not makefile_exists:
+        passed, msg = False, "skipped because make or policy Makefile is unavailable"
+    else:
+        # Use a real (non-preview) runner for this read-only check.
+        syntax_runner = CommandRunner(preview=False, verbose=False)
+        passed, msg = check_module_syntax(
+            te_path,
+            syntax_runner,
+            policy_dir=policy_dir,
+            rhel_major=rhel_major,
+        )
+    record("Policy .te syntax (policy Makefile)", passed, msg)
 
     print("-" * 62, flush=True)
     all_passed = all(p for _, p in results)
@@ -216,6 +237,35 @@ def main(argv=None):
 
     rhel_major = get_rhel_major(os_info)
 
+    if args.dry_run:
+        splunk_home = None
+        splunk_home_error = ""
+        splunk_db = None
+        policy_dir = None
+        policy_dir_error = ""
+
+        try:
+            splunk_home = find_splunk_home(args.splunk_home)
+            splunk_db = get_splunk_db(splunk_home)
+        except EnvironmentError as exc:
+            splunk_home_error = str(exc)
+
+        try:
+            policy_dir = get_selinux_policy_dir()
+        except EnvironmentError as exc:
+            policy_dir_error = str(exc)
+
+        passed = _run_dry_run(
+            splunk_home,
+            splunk_db,
+            rhel_major,
+            src_dir,
+            policy_dir,
+            splunk_home_error=splunk_home_error,
+            policy_dir_error=policy_dir_error,
+        )
+        sys.exit(0 if passed else 1)
+
     # ── Splunk path detection ──────────────────────────────────────────
     try:
         splunk_home = find_splunk_home(args.splunk_home)
@@ -231,11 +281,6 @@ def main(argv=None):
     except EnvironmentError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
-
-    # ── --dry-run: preflight validation only ──────────────────────────
-    if args.dry_run:
-        passed = _run_dry_run(splunk_home, splunk_db, rhel_major, src_dir, policy_dir)
-        sys.exit(0 if passed else 1)
 
     # ── Dependency check ───────────────────────────────────────────────
     include_rbac = bool(args.configure_rbac)

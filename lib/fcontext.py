@@ -15,6 +15,11 @@ _SYSTEMD_DROPIN_DIR = "/etc/systemd/system/Splunkd.service.d"
 _SYSTEMD_DROPIN_FILE = f"{_SYSTEMD_DROPIN_DIR}/selinux-restorecon.conf"
 
 
+def _path_regex(path):
+    """Return a semanage fcontext regex for *path* and all descendants."""
+    return re.escape(path.rstrip("/")) + "(/.*)?"
+
+
 def build_fcontext_rules(splunk_home, splunk_db):
     """
     Build the ordered list of ``(path_regex, selinux_type)`` tuples that
@@ -45,8 +50,7 @@ def build_fcontext_rules(splunk_home, splunk_db):
     # Only add a separate SPLUNK_DB rule when it is not already under SPLUNK_HOME.
     default_db = os.path.join(splunk_home, "var", "lib", "splunk")
     if os.path.realpath(splunk_db) != os.path.realpath(default_db):
-        db = re.escape(splunk_db.rstrip("/"))
-        rules.append((f"{db}(/.*)?", "splunk_rw_t"))
+        rules.append((_path_regex(splunk_db), "splunk_rw_t"))
 
     return rules
 
@@ -104,7 +108,7 @@ def add_extra_fcontext(path, runner, rollback_mgr):
         runner:       :class:`~lib.runner.CommandRunner` instance.
         rollback_mgr: :class:`~lib.rollback.RollbackManager` instance.
     """
-    path_regex = re.escape(path.rstrip("/")) + "(/.*)?'"
+    path_regex = _path_regex(path)
     runner.run([
         "semanage", "fcontext",
         "-a", "-t", "splunk_rw_t",
@@ -119,8 +123,8 @@ def add_extra_fcontext(path, runner, rollback_mgr):
 
 def discover_volume_paths(splunk_home, splunk_db, runner):
     """
-    Run ``splunk btool indexes list volume`` to discover custom cold/hot volume
-    paths that live outside ``SPLUNK_DB``.
+    Run ``splunk btool indexes list volume`` to discover custom volume roots
+    that live outside ``SPLUNK_DB``.
 
     Filters out:
     - Lines containing the literal ``$SPLUNK_DB`` variable reference.
@@ -169,16 +173,14 @@ def discover_volume_paths(splunk_home, splunk_db, runner):
     paths = set()
 
     for line in result.stdout.splitlines():
-        # Filter: only coldPath or hotPath assignments.
-        if not re.search(r"(cold|hot)Path\s*=", line):
-            continue
-        # Filter: skip sub-key lines like "Path.xxx = ...".
-        if re.search(r"Path\.\s*\w", line):
-            continue
-        # Extract the value after the '=' sign.
         if "=" not in line:
             continue
-        value = line.split("=", 1)[1].strip()
+        key, value = [part.strip() for part in line.split("=", 1)]
+        # ``btool indexes list volume`` emits volume roots as ``path = ...``.
+        # Keep coldPath/hotPath too so callers remain tolerant of broader btool
+        # output or older tests.
+        if key not in ("path", "coldPath", "hotPath"):
+            continue
         if not value:
             continue
         # Filter: literal $SPLUNK_DB variable reference.
@@ -273,10 +275,6 @@ def configure_restorecon_dropin(splunk_home, runner, rollback_mgr):
         # Fallback for older systemd (RHEL 7/8): mkdir + write via shell.
         mkdir_cmd = ["mkdir", "-p", _SYSTEMD_DROPIN_DIR]
         runner.run(mkdir_cmd)
-        rollback_mgr.record(
-            ["rm", "-rf", _SYSTEMD_DROPIN_DIR],
-            f"Remove systemd drop-in dir {_SYSTEMD_DROPIN_DIR}",
-        )
         # Write the file via a shell command using tee so it's
         # done through a command, not a direct file write.
         runner.run([
@@ -287,8 +285,16 @@ def configure_restorecon_dropin(splunk_home, runner, rollback_mgr):
         ])
 
     rollback_mgr.record(
-        ["systemctl", "revert", service],
-        f"Revert systemd drop-in for {service}",
+        ["systemctl", "daemon-reload"],
+        f"Reload systemd after removing drop-in for {service}",
+    )
+    rollback_mgr.record(
+        ["rmdir", "--ignore-fail-on-non-empty", _SYSTEMD_DROPIN_DIR],
+        f"Remove empty systemd drop-in dir {_SYSTEMD_DROPIN_DIR}",
+    )
+    rollback_mgr.record(
+        ["rm", "-f", _SYSTEMD_DROPIN_FILE],
+        f"Remove systemd drop-in file {_SYSTEMD_DROPIN_FILE}",
     )
     print(
         f"  Configured ExecStartPre restorecon for {service}",

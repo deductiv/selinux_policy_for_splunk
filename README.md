@@ -86,7 +86,9 @@ The installer performs these steps in order:
    - Auto-discovered volume paths from `splunk btool indexes list volume`
    - Any paths provided via `--add-fcontext`
    - `restorecon -R` on all relevant paths
-5. **Optional** post-install steps: permissive mode, RBAC configuration
+5. **Configure systemd restorecon drop-in** when `Splunkd.service` exists, so
+   file contexts under SPLUNK_HOME are repaired before service start
+6. **Optional** post-install steps: permissive mode, RBAC configuration
 
 ### Dry-run mode
 
@@ -106,6 +108,10 @@ The `--dry-run` flag performs a preflight validation that checks:
 
 Each check reports **PASS** or **FAIL**. The installer exits 0 only if all
 checks pass. **No system changes are made.**
+
+Unlike a normal install, dry-run and help modes do not require Splunk's bundled
+Python; `install.sh` will use `python3` or `python` from `PATH` so it can report
+missing SPLUNK_HOME as a failed preflight check.
 
 ### Preview mode
 
@@ -148,7 +154,7 @@ etc.), the installer can discover and label them automatically:
 ```
 
 Additionally, the installer runs `splunk btool indexes list volume` to
-auto-discover custom cold/hot volume paths from Splunk's configuration.
+auto-discover custom volume `path = ...` roots from Splunk's configuration.
 Paths that fall under SPLUNK_DB (including expanded forms of `$SPLUNK_DB`)
 are filtered out and duplicates are removed automatically.
 

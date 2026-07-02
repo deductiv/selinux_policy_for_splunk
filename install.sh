@@ -13,6 +13,28 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# ── choose Python for metadata/preflight modes ──────────────────────────────
+
+_metadata_mode=0
+for _arg in "$@"; do
+    case "$_arg" in
+        --dry-run|--help|-h)
+            _metadata_mode=1
+            break
+            ;;
+    esac
+done
+
+if [[ "$_metadata_mode" -eq 1 ]]; then
+    for _py in python3 python; do
+        if command -v "$_py" &>/dev/null; then
+            exec "$_py" "$SCRIPT_DIR/install.py" "$@"
+        fi
+    done
+    echo "ERROR: No Python interpreter found. Checked: python3, python" >&2
+    exit 1
+fi
+
 # ── locate SPLUNK_HOME ──────────────────────────────────────────────────────
 # Priority: --splunk-home argument → SPLUNK_HOME env → common candidate paths.
 

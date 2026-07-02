@@ -107,23 +107,57 @@ def set_permissive(runner, rollback_mgr):
     )
 
 
-def check_module_syntax(te_path, runner):
+def check_module_syntax(te_path, runner, policy_dir=None, rhel_major=None):
     """
-    Run a ``checkmodule`` syntax check on *te_path*.
+    Run a policy syntax check on *te_path*.
 
-    Used by ``--dry-run`` preflight validation.  A temporary ``.mod`` output
-    file is written to a temp directory and discarded afterwards.
+    When *policy_dir* is provided, this uses the SELinux reference-policy
+    Makefile in a temporary copy of the module sources.  That is the correct
+    path for ``.te`` files that use M4 policy macros such as
+    ``policy_module``.  Without *policy_dir*, it falls back to a raw
+    ``checkmodule`` invocation for compatibility with existing callers.
 
     Returns:
         ``(passed: bool, message: str)``
     """
+    if policy_dir:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = os.path.dirname(os.path.abspath(te_path))
+            for name in ("splunk.te", "splunk.if", "splunk.fc"):
+                src = os.path.join(src_dir, name)
+                if os.path.exists(src):
+                    shutil.copy2(src, os.path.join(tmpdir, name))
+
+            make_cmd = ["make", "-f", os.path.join(policy_dir, "Makefile")]
+            if rhel_major == 7:
+                make_cmd.append("DISTRO=rhel7")
+
+            try:
+                result = runner.run(
+                    make_cmd,
+                    cwd=tmpdir,
+                    check=False,
+                    capture=True,
+                )
+            except OSError as exc:
+                return False, f"policy syntax check failed: {exc}"
+            if result is None:
+                return True, "policy syntax check skipped (preview mode)"
+            if result.returncode == 0:
+                return True, "policy syntax OK"
+            msg = (result.stderr or result.stdout or "").strip()
+            return False, f"policy syntax error: {msg}"
+
     with tempfile.TemporaryDirectory() as tmpdir:
         mod_path = os.path.join(tmpdir, "splunk.mod")
-        result = runner.run(
-            ["checkmodule", "-M", "-m", "-o", mod_path, te_path],
-            check=False,
-            capture=True,
-        )
+        try:
+            result = runner.run(
+                ["checkmodule", "-M", "-m", "-o", mod_path, te_path],
+                check=False,
+                capture=True,
+            )
+        except OSError as exc:
+            return False, f"policy syntax check failed: {exc}"
         if result is None:
             # Preview mode — treat as pass
             return True, "checkmodule skipped (preview mode)"

@@ -154,6 +154,38 @@ class TestCheckModuleSyntax(unittest.TestCase):
             passed, msg = check_module_syntax("/path/splunk.te", runner)
         self.assertTrue(passed)
 
+    def test_policy_dir_uses_makefile(self):
+        runner = self._make_runner(returncode=0)
+        with patch("tempfile.TemporaryDirectory") as mock_tmp, \
+             patch("os.path.exists", return_value=False):
+            mock_tmp.return_value.__enter__ = lambda s: "/tmp/fake"
+            mock_tmp.return_value.__exit__ = MagicMock(return_value=False)
+            passed, _ = check_module_syntax(
+                "/path/splunk.te",
+                runner,
+                policy_dir="/usr/share/selinux/devel",
+                rhel_major=8,
+            )
+        self.assertTrue(passed)
+        cmd = runner.run.call_args[0][0]
+        self.assertEqual(cmd[:2], ["make", "-f"])
+        self.assertIn("/usr/share/selinux/devel/Makefile", cmd)
+
+    def test_policy_dir_rhel7_includes_distro(self):
+        runner = self._make_runner(returncode=0)
+        with patch("tempfile.TemporaryDirectory") as mock_tmp, \
+             patch("os.path.exists", return_value=False):
+            mock_tmp.return_value.__enter__ = lambda s: "/tmp/fake"
+            mock_tmp.return_value.__exit__ = MagicMock(return_value=False)
+            check_module_syntax(
+                "/path/splunk.te",
+                runner,
+                policy_dir="/usr/share/selinux/devel",
+                rhel_major=7,
+            )
+        cmd = runner.run.call_args[0][0]
+        self.assertIn("DISTRO=rhel7", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

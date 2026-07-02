@@ -11,7 +11,7 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from lib.fcontext import build_fcontext_rules, apply_fcontext_rules, run_restorecon, discover_volume_paths, configure_restorecon_dropin
+from lib.fcontext import build_fcontext_rules, apply_fcontext_rules, run_restorecon, add_extra_fcontext, discover_volume_paths, configure_restorecon_dropin
 from lib.runner import CommandRunner
 from lib.rollback import RollbackManager
 
@@ -128,13 +128,23 @@ class TestApplyFcontextRules(unittest.TestCase):
             self.assertEqual(cmd[0], "semanage")
 
     def test_rollback_contains_path_regex(self):
-        path_regex = "/opt/splunk(/.*)?'"
+        path_regex = "/opt/splunk(/.*)?"
         rules = [(path_regex, "splunk_rw_t")]
         runner = _mock_runner()
         rollback = RollbackManager()
         apply_fcontext_rules(rules, runner, rollback)
         undo_cmd = rollback._stack[0]["cmd"]
         self.assertIn(path_regex, undo_cmd)
+
+
+class TestAddExtraFcontext(unittest.TestCase):
+    def test_extra_path_regex_has_no_trailing_quote(self):
+        runner = _mock_runner()
+        rollback = RollbackManager()
+        add_extra_fcontext("/data/hot", runner, rollback)
+        cmd = runner.run.call_args_list[0][0][0]
+        self.assertIn("/data/hot(/.*)?", cmd)
+        self.assertNotIn("/data/hot(/.*)?'", cmd)
 
 
 class TestRunRestorecon(unittest.TestCase):
@@ -210,6 +220,17 @@ class TestDiscoverVolumePaths(unittest.TestCase):
              patch("os.path.realpath", side_effect=lambda p: p):
             paths = discover_volume_paths("/opt/splunk", "/opt/splunk/var/lib/splunk", runner)
         self.assertEqual(paths, ["/data/hot_volume"])
+
+    def test_parses_volume_path(self):
+        stdout = "[volume:cold]\npath = /data/cold_volume\n"
+        result = self._mock_result(stdout=stdout)
+        runner = self._runner(result)
+        with patch("os.path.isfile", return_value=True), \
+             patch("os.access", return_value=True), \
+             patch("os.path.exists", return_value=True), \
+             patch("os.path.realpath", side_effect=lambda p: p):
+            paths = discover_volume_paths("/opt/splunk", "/opt/splunk/var/lib/splunk", runner)
+        self.assertEqual(paths, ["/data/cold_volume"])
 
     def test_filters_out_splunk_db_literal(self):
         stdout = "coldPath = $SPLUNK_DB\n"
@@ -436,7 +457,7 @@ class TestConfigureRestoreconDropin(unittest.TestCase):
                        if "mkdir" in c[0][0]]
         self.assertEqual(len(mkdir_calls), 1)
 
-    def test_rollback_registered_for_systemctl_revert(self):
+    def test_rollback_registered_for_dropin_file_only(self):
         runner = self._mock_runner()
         rollback = RollbackManager()
 
@@ -450,11 +471,12 @@ class TestConfigureRestoreconDropin(unittest.TestCase):
 
         with patch("lib.fcontext._check_systemctl_stdin_flag", return_value=True):
             configure_restorecon_dropin("/opt/splunk", runner, rollback)
-        # Should have registered systemctl revert
-        revert_cmds = [e["cmd"] for e in rollback._stack
-                       if "revert" in e["cmd"]]
-        self.assertEqual(len(revert_cmds), 1)
-        self.assertIn("Splunkd.service", str(revert_cmds[0]))
+        undo_cmds = [e["cmd"] for e in rollback._stack]
+        self.assertIn(
+            ["rm", "-f", "/etc/systemd/system/Splunkd.service.d/selinux-restorecon.conf"],
+            undo_cmds,
+        )
+        self.assertFalse(any("revert" in cmd for cmd in undo_cmds))
 
 
 if __name__ == "__main__":
