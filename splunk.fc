@@ -6,4 +6,9 @@
 
 /opt/splunk(forwarder)?(/.*)?    gen_context(system_u:object_r:splunk_rw_t,s0)
 
+# SysV init script (RHEL 7)
 /etc/rc\.d/init\.d/splunk    --    gen_context(system_u:object_r:splunk_initrc_exec_t,s0)
+
+# systemd service units (RHEL 8/9)
+/etc/systemd/system/Splunk[^/]*\.service    --    gen_context(system_u:object_r:systemd_unit_file_t,s0)
+/usr/lib/systemd/system/Splunk[^/]*\.service    --    gen_context(system_u:object_r:systemd_unit_file_t,s0)

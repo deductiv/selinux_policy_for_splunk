@@ -1,4 +1,4 @@
-policy_module(splunk, 2.0.1)
+policy_module(splunk, 3.0.0)
 
 gen_require(`
     attribute systemprocess;
@@ -46,16 +46,20 @@ allow splunk_t self:unix_dgram_socket { connected_stream_socket_perms sendto rec
 allow splunk_t self:dir { write remove_name add_name };
 allow splunk_t self:file { execute unlink create execute_no_trans };
 allow splunk_t splunk_rw_t:fifo_file manage_fifo_file_perms;
-allow splunk_t self:capability { sys_resource dac_override sys_ptrace kill };
+# sys_nice/fowner/chown required by embedded mongod (WiredTiger storage engine, mongod 4.0+)
+allow splunk_t self:capability { sys_resource dac_override sys_ptrace kill sys_nice fowner chown };
 
-ifdef(`distro_rhel7',`
-
-	gen_require(`
-		class capability2 block_suspend;
-	')
-
-	allow splunk_t self:capability2 block_suspend;
+# capability2 block_suspend: prevents system sleep during heavy indexing (RHEL 7+)
+gen_require(`
+	class capability2 block_suspend;
 ')
+allow splunk_t self:capability2 block_suspend;
+
+# MongoDB kvstore (mongod/WiredTiger) creates Unix sockets under $SPLUNK_HOME/var/run/splunk/
+allow splunk_t splunk_rw_t:sock_file { create unlink setattr };
+
+# mongod (4.0+) uses netlink sockets for network interface enumeration
+allow splunk_t self:netlink_route_socket { create bind getattr read };
 
 manage_dirs_pattern(splunk_t, splunk_tmp_t, splunk_tmp_t)
 manage_files_pattern(splunk_t, splunk_tmp_t, splunk_tmp_t)
@@ -67,11 +71,16 @@ manage_dirs_pattern(splunk_t, splunk_rw_t, splunk_rw_t)
 manage_lnk_files_pattern(splunk_t, splunk_rw_t, splunk_rw_t)
 
 ifndef(`distro_rhel7',`
-	consoletype_exec(splunk_t)
+	optional_policy(`
+		consoletype_exec(splunk_t)
+	')
 ')
 
 corecmd_exec_bin(splunk_t)
 corecmd_exec_shell(splunk_t)
+
+# Python 3.9+ and mongod 4.0+ read cgroup info for resource management
+fs_read_cgroup_files(splunk_t)
 
 ## network
 
@@ -137,6 +146,16 @@ dev_read_urand(splunk_t)
 fs_manage_tmpfs_dirs(splunk_t)
 fs_manage_tmpfs_files(splunk_t)
 userdom_rw_inherited_user_tmp_files(splunk_t)
+
+# systemd-specific rules for RHEL 8/9 and other systemd-based distributions
+ifdef(`init_systemd',`
+	init_list_pid_dirs(splunk_t)
+	systemd_read_fifo_file_passwd_run(splunk_t)
+')
+
+# Suppress noisy audit events for operations Splunk probes but does not require
+dontaudit splunk_t self:capability { net_admin sys_admin sys_module };
+dontaudit splunk_t self:capability2 { audit_write audit_read };
 
 ########################################
 #
